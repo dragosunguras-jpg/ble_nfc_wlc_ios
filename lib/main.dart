@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -1605,7 +1607,7 @@ class OverviewScreen extends StatelessWidget {
 
 enum BoardPart { wlc, nfc, mcu }
 
-class Board3D extends StatelessWidget {
+class Board3D extends StatefulWidget {
   final bool wlcActive, cardActive;
   final ValueChanged<BoardPart> onPart;
 
@@ -1617,57 +1619,171 @@ class Board3D extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-        builder: (context, box) => Stack(
-          fit: StackFit.expand,
-          children: [
-            Container(color: const Color(0xFFF0F4FC)),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 20),
-              child: Image.asset(
-                'assets/board3d_preview.png',
-                fit: BoxFit.contain,
-              ),
-            ),
+  State<Board3D> createState() => _Board3DState();
+}
 
-            // Invisible hit targets only. The labels/highlights are already
-            // baked into board3d_preview.png, so nothing is drawn here.
-            Positioned(
-              left: box.maxWidth * .15,
-              top: box.maxHeight * .34,
-              width: box.maxWidth * .30,
-              height: box.maxHeight * .24,
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: () => onPart(BoardPart.wlc),
-                child: const SizedBox.expand(),
-              ),
+class _Board3DState extends State<Board3D> {
+  MethodChannel? _channel;
+  bool _nativeFailed = false;
+
+  Map<String, Object> get _flags => {
+    'wlcActive': widget.wlcActive,
+    'cardActive': widget.cardActive,
+  };
+
+  bool get _native => !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.iOS && !_nativeFailed;
+
+  Future<void> _created(int id) async {
+    final channel = MethodChannel('renesas.board3d/$id');
+    _channel = channel;
+    channel.setMethodCallHandler((call) async {
+      if (!mounted || call.method != 'part') return;
+      final part = switch (call.arguments) {
+        'wlc' => BoardPart.wlc,
+        'nfc' => BoardPart.nfc,
+        'mcu' => BoardPart.mcu,
+        _ => null,
+      };
+      if (part != null) widget.onPart(part);
+    });
+    try {
+      final ready = await channel.invokeMethod<bool>('ready');
+      if (!mounted || _channel != channel) return;
+      if (ready != true) {
+        setState(() => _nativeFailed = true);
+        return;
+      }
+      await _sendFlags();
+    } on PlatformException {
+      if (mounted && _channel == channel) {
+        setState(() => _nativeFailed = true);
+      }
+    } on MissingPluginException {
+      if (mounted && _channel == channel) {
+        setState(() => _nativeFailed = true);
+      }
+    }
+  }
+
+  Future<void> _sendFlags() async {
+    try {
+      await _channel?.invokeMethod<void>('status', _flags);
+    } on PlatformException {
+      // Navigation buttons remain available even if the native view fails.
+    } on MissingPluginException {
+      // The view may already be disposed during navigation.
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant Board3D oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.wlcActive != widget.wlcActive ||
+        oldWidget.cardActive != widget.cardActive) {
+      unawaited(_sendFlags());
+    }
+  }
+
+  Future<void> _reset() async {
+    try {
+      await _channel?.invokeMethod<void>('reset');
+    } on PlatformException {
+      // The component buttons remain functional.
+    } on MissingPluginException {
+      // The platform view is no longer present.
+    }
+  }
+
+  @override
+  void dispose() {
+    _channel?.setMethodCallHandler(null);
+    _channel = null;
+    super.dispose();
+  }
+
+  Widget _partButton(String label, BoardPart part, bool active) {
+    return OutlinedButton(
+      onPressed: () => widget.onPart(part),
+      style: OutlinedButton.styleFrom(
+        foregroundColor: active ? const Color(0xFF17713B) : renesasBlue,
+        backgroundColor: active ? const Color(0xFFE0F4E7) : null,
+        side: BorderSide(color: active ? riseColor : renesasBlue.withAlpha(100)),
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      ),
+      child: Text(label, style: const TextStyle(fontSize: 12)),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Expanded(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (_native)
+                  UiKitView(
+                    viewType: 'renesas.board3d',
+                    creationParams: _flags,
+                    creationParamsCodec: const StandardMessageCodec(),
+                    onPlatformViewCreated: _created,
+                    gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
+                      Factory<OneSequenceGestureRecognizer>(
+                        () => EagerGestureRecognizer(),
+                      ),
+                    },
+                  )
+                else
+                  ColoredBox(
+                    color: const Color(0xFFF0F4FC),
+                    child: Image.asset('assets/board3d_v2_preview.png',
+                      fit: BoxFit.contain),
+                  ),
+                if (_native)
+                  Positioned(
+                    top: 6,
+                    right: 6,
+                    child: Material(
+                      color: Colors.white.withAlpha(235),
+                      borderRadius: BorderRadius.circular(30),
+                      child: IconButton(
+                        tooltip: 'Reset view',
+                        onPressed: _reset,
+                        icon: const Icon(Icons.refresh, color: renesasBlue),
+                      ),
+                    ),
+                  ),
+                if (_nativeFailed)
+                  const Positioned(
+                    left: 8,
+                    right: 8,
+                    bottom: 8,
+                    child: Text('3D unavailable · select a component below',
+                      textAlign: TextAlign.center, style: TextStyle(fontSize: 11)),
+                  ),
+              ],
             ),
-            Positioned(
-              left: box.maxWidth * .43,
-              top: box.maxHeight * .37,
-              width: box.maxWidth * .42,
-              height: box.maxHeight * .29,
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: () => onPart(BoardPart.nfc),
-                child: const SizedBox.expand(),
-              ),
-            ),
-            Positioned(
-              left: box.maxWidth * .48,
-              top: box.maxHeight * .58,
-              width: box.maxWidth * .28,
-              height: box.maxHeight * .15,
-              child: GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: () => onPart(BoardPart.mcu),
-                child: const SizedBox.expand(),
-              ),
-            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            _partButton('WLC', BoardPart.wlc, widget.wlcActive),
+            _partButton('PTX205R', BoardPart.nfc, widget.cardActive),
+            _partButton('RA6B1', BoardPart.mcu, false),
           ],
         ),
-      );
+      ],
+    );
+  }
 }
 
 class EventTerminal extends StatelessWidget {
