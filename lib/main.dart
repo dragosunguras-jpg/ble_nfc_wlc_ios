@@ -3,9 +3,11 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 
 import 'oem_catalog.dart';
+import 'ptx_status.dart';
 
 void main() => runApp(const BleNfcWlcApp());
 
@@ -507,6 +509,25 @@ class PslStatus {
   static PslStatus? parse(List<int> b) => b.length < 9 ? null : PslStatus(b[0], (b[1] & 1) != 0, u16(b, 2), u32(b, 5));
 }
 
+enum QAction { start, stop }
+
+// Decode the full PTX status using the Android companion app's status table.
+String? qActionOutcome(QAction action, PslStatus status, PslStatus? before, bool hasResult) {
+  if (action == QAction.stop && status.state == 0) {
+    return status.error == 0 ? 'Reader running again.' : 'Reader idle; firmware reports ${formatPtxStatus(status.error)}.';
+  }
+  if (action == QAction.start) {
+    if (status.state == 1) return 'Measurement started.';
+    if (status.state == 0 && status.error != 0) {
+      return 'Reader idle; firmware reports ${formatPtxStatus(status.error)}. Start not confirmed.';
+    }
+    if (status.state == 0 && (hasResult || (before != null && status.sweeps != before.sweeps))) {
+      return 'Measurement completed; reader running again.';
+    }
+  }
+  return null;
+}
+
 class QParams {
   int spanKhz;
   int stepKhz;
@@ -516,7 +537,8 @@ class QParams {
   int get startHz => 13560000 - spanKhz * 1000 ~/ 2;
   int get stepHz => stepKhz * 1000;
   int get points => (spanKhz + stepKhz - 1) ~/ stepKhz;
-  bool get valid => spanKhz >= 1 && spanKhz <= 5000 && stepKhz >= 1 && stepKhz <= 255 && points >= 1 && points <= 1000;
+  bool get valid => spanKhz >= 1 && spanKhz <= 5000 && stepKhz >= 1 && stepKhz <= 255 && avgIndex >= 0 && avgIndex <= 5 && points >= 1 && points <= 1000;
+  List<int> encodeStart() => [1, spanKhz & 0xFF, (spanKhz >> 8) & 0xFF, stepKhz & 0xFF, avgIndex & 0xFF, continuous ? 1 : 0];
 }
 
 class QResult {
@@ -625,6 +647,29 @@ class BleController extends ChangeNotifier {
   QResult? qResult;
   String? qMessage;
   final List<int> _qAmps = [];
+  QAction? _qAction;
+  PslStatus? _qBefore;
+  Timer? _qActionTimer;
+  int _qGeneration = 0;
+  bool _qWriting = false, _qRefreshing = false, qStatusUncertain = false;
+  String? qLastTx, qLastRx;
+  DateTime? qLastRxTime;
+  bool get qBusy => _qAction != null || _qWriting || _qRefreshing;
+  bool get qCanStart => pslService && !qBusy && !qStatusUncertain && pslStatus?.state == 0 && qParams.valid;
+  bool get qCanStop => pslService && !qBusy && pslStatus?.state == 1;
+
+  void _resetQAction() {
+    _qGeneration++;
+    _qActionTimer?.cancel();
+    _qAction = null;
+    _qBefore = null;
+    _qWriting = false;
+    _qRefreshing = false;
+    qStatusUncertain = false;
+    qLastTx = null;
+    qLastRx = null;
+    qLastRxTime = null;
+  }
 
   OemStatus? oemStatus;
   Map<int, int> oemDefaults = {};
@@ -765,6 +810,7 @@ class BleController extends ChangeNotifier {
   }
 
   Future<void> _closeConnection({required bool keepIdentity}) async {
+    _resetQAction();
     _scanTimer?.cancel(); _connectTimer?.cancel(); _readyTimer?.cancel(); _pollTimer?.cancel(); _pollActionTimer?.cancel(); _oemTimer?.cancel();
     for (final s in _notifySubs) { await s.cancel(); }
     _notifySubs.clear();
@@ -776,6 +822,7 @@ class BleController extends ChangeNotifier {
   }
 
   void _resetSessionData() {
+    _resetQAction();
     batteryPercent = null; batteryHistory.clear(); _batteryReadInProgress = false; systemStatus = null; statusHistory.clear(); gotBattery = false; gotStatus = false; expectBattery = false; expectStatus = false;
     reads = 0; notifications = 0; failedReads = 0; services = [];
     card = null; exchanges.clear(); cardService = false;
@@ -837,17 +884,17 @@ class BleController extends ChangeNotifier {
     return null;
   }
 
-  Future<bool> _write(String svc, String chr, List<int> value) async {
+  Future<bool> _write(String svc, String chr, List<int> value, {int tries = 3}) async {
     final q = _q(svc, chr);
     if (q == null) return false;
-    for (var i = 0; i < 3; i++) {
+    for (var i = 0; i < tries; i++) {
       try {
         // On iOS an encrypted characteristic automatically asks CoreBluetooth to pair.
         // iOS intentionally does not allow apps to auto-enter the passkey like Android does.
         await ble.writeCharacteristicWithResponse(q, value: value).timeout(const Duration(seconds: 30));
         return true;
       } catch (e) {
-        if (i == 2) {
+        if (i == tries - 1) {
           log('Write failed (${chr.substring(0, 8)}): $e', LogArea.ble, kind: LogKind.warn);
           return false;
         }
@@ -1125,8 +1172,8 @@ class BleController extends ChangeNotifier {
       _pollActionTimer?.cancel();
       pollBusy = false;
       final failed = st.error != 0;
-      pollMessage = failed ? 'The reader could not start with these settings (error 0x${st.error.toRadixString(16)}): it uses the defaults.' : 'Done. The reader restarted with the new settings.';
-      log(failed ? 'Reader polling settings rejected, defaults restored' : 'Polling settings applied, reader restarted', LogArea.ptx, kind: failed ? LogKind.warn : LogKind.ok);
+      pollMessage = failed ? 'The reader could not start with these settings (error ${formatPtxStatus(st.error)}): it uses the defaults.' : 'Done. The reader restarted with the new settings.';
+      log(failed ? 'Reader polling settings rejected, defaults restored: ${formatPtxStatus(st.error)}' : 'Polling settings applied, reader restarted', LogArea.ptx, kind: failed ? LogKind.warn : LogKind.ok);
     }
     _emit();
   }
@@ -1170,29 +1217,110 @@ class BleController extends ChangeNotifier {
   void clearQ() { _qAmps.clear(); qTrace = null; qKept.clear(); qResult = null; qMessage = null; _emit(); }
 
   Future<void> startQ() async {
-    if (!qParams.valid || (pslStatus?.state ?? 0) != 0) return;
+    if (!qCanStart) return;
     _qAmps.clear();
     qRunParams = QParams(spanKhz: qParams.spanKhz, stepKhz: qParams.stepKhz, avgIndex: qParams.avgIndex, continuous: qParams.continuous);
     if (qKeep && qTrace != null) { qKept.add(qTrace!); if (qKept.length > 6) qKept.removeAt(0); } else if (!qKeep) qKept.clear();
-    qTrace = null; qResult = null; qMessage = 'Starting: the reader is stopped and its RF field switched off…'; _emit();
-    final p = qParams;
-    final ok = await _write(AppUuids.pslService, AppUuids.pslControl, [1, p.spanKhz & 0xFF, (p.spanKhz >> 8) & 0xFF, p.stepKhz & 0xFF, p.avgIndex & 0xFF, p.continuous ? 1 : 0]);
-    if (!ok) { qMessage = 'Could not send the request. If iOS asks for the board passkey, complete pairing and try again.'; _emit(); }
+    qTrace = null;
+    qResult = null;
+    await _sendQAction(QAction.start, qRunParams!.encodeStart());
   }
 
   Future<void> stopQ() async {
-    qMessage = 'Stopping: the reader restarts automatically…'; _emit();
-    if (!await _write(AppUuids.pslService, AppUuids.pslControl, [2])) { qMessage = 'Could not send the request.'; _emit(); }
+    if (!qCanStop) return;
+    await _sendQAction(QAction.stop, [2]);
+  }
+
+  Future<void> _sendQAction(QAction action, List<int> payload) async {
+    final generation = ++_qGeneration;
+    _qBefore = pslStatus;
+    _qAction = action;
+    _qWriting = true;
+    qMessage = action == QAction.start
+        ? 'Sending Start; waiting for firmware status…'
+        : 'Sending Stop; waiting for firmware status…';
+    qLastTx = hexBytes(payload);
+    log('PSL TX ${action.name}: $qLastTx', LogArea.ptx);
+    // A write timeout is ambiguous: do not automatically repeat START/STOP.
+    final ok = await _write(AppUuids.pslService, AppUuids.pslControl, payload, tries: 1);
+    if (generation != _qGeneration) return;
+    _qWriting = false;
+    if (_qAction == null) { _emit(); return; }
+    if (!ok) {
+      qMessage = 'BLE write not confirmed. Checking firmware status…';
+      _emit();
+      await _checkQAction(generation, writeConfirmed: false);
+      return;
+    }
+    _qActionTimer?.cancel();
+    _qActionTimer = Timer(const Duration(seconds: 10), () {
+      unawaited(_checkQAction(generation, writeConfirmed: true));
+    });
+    _emit();
+  }
+
+  Future<void> _checkQAction(int generation, {required bool writeConfirmed}) async {
+    if (generation != _qGeneration || _qAction == null) return;
+    final b = await _read(AppUuids.pslService, AppUuids.pslStatus);
+    if (generation != _qGeneration || _qAction == null) return;
+    final valid = b != null && PslStatus.parse(b) != null;
+    if (b != null) _handlePslStatusBytes(b);
+    if (_qAction == null) return;
+    final action = _qAction!;
+    _qAction = null;
+    _qBefore = null;
+    qStatusUncertain = !valid;
+    qMessage = !valid
+        ? 'No valid PSL status received. Refresh status before retrying.'
+        : '${action.name.toUpperCase()} not confirmed by firmware. Check the last reported status.';
+    log('PSL ${action.name}: ${writeConfirmed ? "write acknowledged" : "write unconfirmed"}; $qMessage', LogArea.ptx, kind: LogKind.warn);
+  }
+
+  Future<void> refreshQStatus() async {
+    if (qBusy || !pslService) return;
+    final generation = _qGeneration;
+    _qRefreshing = true;
+    _emit();
+    final b = await _read(AppUuids.pslService, AppUuids.pslStatus);
+    if (generation != _qGeneration) return;
+    _qRefreshing = false;
+    if (b == null || PslStatus.parse(b) == null) {
+      qStatusUncertain = true;
+      if (b != null) _handlePslStatusBytes(b);
+      qMessage = 'Could not refresh PSL status. Check BLE connection.';
+      log(qMessage!, LogArea.ptx, kind: LogKind.warn);
+      return;
+    }
+    qMessage = null;
+    _handlePslStatusBytes(b);
   }
 
   void _handlePslStatusBytes(List<int> b) {
-    final st = PslStatus.parse(b); if (st == null) return;
-    final prev = pslStatus; pslStatus = st;
-    if (st.state == 0 && prev != null && prev.state != 0) qMessage = null;
-    if (prev?.state != st.state) {
-      if (st.state == 1) log('Q measurement started, reader paused', LogArea.ptx);
-      if (st.state == 2) log('Q measurement stopped, restarting the reader', LogArea.ptx);
-      if (st.state == 0 && prev != null && prev.state != 0) log('Reader running again', LogArea.ptx, kind: LogKind.ok);
+    final st = PslStatus.parse(b);
+    qLastRx = hexBytes(b);
+    qLastRxTime = DateTime.now();
+    if (st == null) {
+      log('PSL RX invalid status (${b.length} bytes): $qLastRx', LogArea.ptx, kind: LogKind.warn);
+      return;
+    }
+    final prev = pslStatus;
+    pslStatus = st;
+    qStatusUncertain = false;
+    final action = _qAction;
+    if (action != null) {
+      final outcome = qActionOutcome(action, st, _qBefore, qResult != null);
+      if (outcome != null) {
+        _qActionTimer?.cancel();
+        _qAction = null;
+        _qBefore = null;
+        qMessage = outcome;
+      }
+    } else if (prev?.state != st.state) {
+      qMessage = null;
+    }
+    if (action != null || prev?.state != st.state || prev?.error != st.error) {
+      log('PSL RX status: $qLastRx | state=${st.state}, sweeps=${st.sweeps}, error=${formatPtxStatus(st.error)}',
+          LogArea.ptx, kind: st.error != 0 ? LogKind.warn : LogKind.info);
     }
     _emit();
   }
@@ -1306,6 +1434,7 @@ class BleController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _resetQAction();
     _scanTimer?.cancel(); _connectTimer?.cancel(); _readyTimer?.cancel(); _pollTimer?.cancel(); _pollActionTimer?.cancel(); _oemTimer?.cancel();
     _scanSub?.cancel(); _connSub?.cancel();
     for (final s in _notifySubs) { s.cancel(); }
@@ -2328,7 +2457,7 @@ class CardReaderScreen extends StatelessWidget {
 class PollingScreen extends StatefulWidget {final BleController c;const PollingScreen({super.key,required this.c});@override State<PollingScreen> createState()=>_PollingScreenState();}
 class _PollingScreenState extends State<PollingScreen>{
   static const modes={1:'NFC Forum',2:'EMVCo',3:'ISO'}; static const strategies={0:'Automatic',1:'NFC-A first',2:'NFC-B first',3:'NFC-F first',4:'NFC-V first'};static const bail={0:'No bail-out',1:'After NFC-A',2:'After NFC-A or B',3:'After NFC-A, B or F'};
-  @override Widget build(BuildContext context){final c=widget.c,s=c.pollDraft;if(!c.pollService)return const Text('The connected firmware has no polling settings service.');if(s==null)return const Text('Loading the settings…');final busy=c.pollBusy||c.pollStatus?.restarting==true,changed=!s.sameAs(c.pollActive);return ListView(children:[const Text('Polling settings',style:TextStyle(fontSize:20,fontWeight:FontWeight.bold)),const SizedBox(height:12),const Text('The reader looks for cards in a loop. Changes only take effect after the reader is restarted: Apply stops it, switches the RF field off and starts it again with the new settings.',style:TextStyle(fontSize:12,color:Color(0xFF65728A))),_section('Discovery loop'),Wrap(spacing:8,runSpacing:8,children:[_pick('Poll mode',s.pollMode,modes,!busy,(v){s.pollMode=v;c.editPoll(s.copy());}),_pick('Polling strategy',s.initialTech,strategies,!busy,(v){s.initialTech=v;c.editPoll(s.copy());}),_pick('Loop',s.lpcd==0?0:s.lpcd==1?1:2,const {0:'Regular',1:'LPCD',2:'Hybrid'},!busy,(v){s.lpcd=v==0?0:v==1?1:2;c.editPoll(s.copy());}),_pick('Bail-out strategy',s.bailOut,bail,!busy,(v){s.bailOut=v;c.editPoll(s.copy());})]),_section('Technologies'),_tech('Type A',s.typeA,s.freqA,s.limitA,busy,(v){s.typeA=v;},(v){s.freqA=v;},(v){s.limitA=v;}),_tech('Type B',s.typeB,s.freqB,s.limitB,busy,(v){s.typeB=v;},(v){s.freqB=v;},(v){s.limitB=v;}),_tech('Type F 212 kbps',s.typeF212,s.freqF,s.limitF,busy,(v){s.typeF212=v;},(v){s.freqF=v;},(v){s.limitF=v;}),CheckboxListTile(value:s.typeF424,onChanged:busy?null:(v){s.typeF424=v??false;c.editPoll(s.copy());},title:const Text('Type F 424 kbps',style:TextStyle(fontSize:13)),subtitle:const Text('(frequency and limit as Type F 212)',style:TextStyle(fontSize:10)),controlAffinity:ListTileControlAffinity.leading,contentPadding:EdgeInsets.zero),_tech('Type V',s.typeV,s.freqV,s.limitV,busy,(v){s.typeV=v;},(v){s.freqV=v;},(v){s.limitV=v;}),_section('Protocols'),CheckboxListTile(value:s.disableIsoDep,onChanged:busy?null:(v){s.disableIsoDep=v??false;c.editPoll(s.copy());},title:const Text('Disable ISO-DEP'),contentPadding:EdgeInsets.zero),CheckboxListTile(value:s.disableNfcDep,onChanged:busy?null:(v){s.disableNfcDep=v??false;c.editPoll(s.copy());},title:const Text('Disable NFC-DEP (P2P)'),contentPadding:EdgeInsets.zero),CheckboxListTile(value:s.ddpc,onChanged:busy?null:(v){s.ddpc=v??false;c.editPoll(s.copy());},title:const Text('Enable DDPC (dynamic power control)'),contentPadding:EdgeInsets.zero),_section('Timing'),Row(children:[const Expanded(child:Text('Idle time between poll cycles')),SizedBox(width:90,child:TextFormField(initialValue:s.idleMs.toString(),enabled:!busy,keyboardType:TextInputType.number,onChanged:(v){s.idleMs=int.tryParse(v)??s.idleMs;c.editPoll(s.copy());},decoration:const InputDecoration(isDense:true,border:OutlineInputBorder()))),const Text(' ms')]),const SizedBox(height:12),if(changed&&!busy)const Text('Not applied yet: the reader still runs with the previous settings.',style:TextStyle(fontSize:12,color:fallColor)),const SizedBox(height:6),FilledButton(onPressed:changed&&!busy?c.applyPoll:null,child:Text(busy?'Restarting the reader…':'Apply and restart reader')),Row(children:[Expanded(child:OutlinedButton(onPressed:changed&&!busy?c.revertPoll:null,child:const Text('Revert edits'))),const SizedBox(width:8),Expanded(child:OutlinedButton(onPressed:!busy?c.restorePollDefaults:null,child:const Text('Firmware defaults')))]),if(c.pollMessage!=null)Text(c.pollMessage!,style:TextStyle(fontSize:11,color:c.pollMessage!.startsWith('Done')?riseColor:busy?const Color(0xFF65728A):fallColor)),const SizedBox(height:8),const Text('"Firmware defaults" (A, B, F 212 and V, every cycle, 5 devices, 100 ms) also restarts the reader. The settings are kept in RAM: after the board is reset it starts with the defaults again.',style:TextStyle(fontSize:10,color:Color(0xFF65728A)))]);}
+  @override Widget build(BuildContext context){final c=widget.c,s=c.pollDraft;if(!c.pollService)return const Text('The connected firmware has no polling settings service.');if(s==null)return const Text('Loading the settings…');final busy=c.pollBusy||c.pollStatus?.restarting==true,changed=!s.sameAs(c.pollActive);return ListView(children:[const Text('Polling settings',style:TextStyle(fontSize:20,fontWeight:FontWeight.bold)),const SizedBox(height:12),const Text('The reader looks for cards in a loop. Changes only take effect after the reader is restarted: Apply stops it, switches the RF field off and starts it again with the new settings.',style:TextStyle(fontSize:12,color:Color(0xFF65728A))),_section('Discovery loop'),Wrap(spacing:8,runSpacing:8,children:[_pick('Poll mode',s.pollMode,modes,!busy,(v){s.pollMode=v;c.editPoll(s.copy());}),_pick('Polling strategy',s.initialTech,strategies,!busy,(v){s.initialTech=v;c.editPoll(s.copy());}),_pick('Loop',s.lpcd==0?0:s.lpcd==1?1:2,const {0:'Regular',1:'LPCD',2:'Hybrid'},!busy,(v){s.lpcd=v==0?0:v==1?1:2;c.editPoll(s.copy());}),_pick('Bail-out strategy',s.bailOut,bail,!busy,(v){s.bailOut=v;c.editPoll(s.copy());})]),_section('Technologies'),_tech('Type A',s.typeA,s.freqA,s.limitA,busy,(v){s.typeA=v;},(v){s.freqA=v;},(v){s.limitA=v;}),_tech('Type B',s.typeB,s.freqB,s.limitB,busy,(v){s.typeB=v;},(v){s.freqB=v;},(v){s.limitB=v;}),_tech('Type F 212 kbps',s.typeF212,s.freqF,s.limitF,busy,(v){s.typeF212=v;},(v){s.freqF=v;},(v){s.limitF=v;}),CheckboxListTile(value:s.typeF424,onChanged:busy?null:(v){s.typeF424=v??false;c.editPoll(s.copy());},title:const Text('Type F 424 kbps',style:TextStyle(fontSize:13)),subtitle:const Text('(frequency and limit as Type F 212)',style:TextStyle(fontSize:10)),controlAffinity:ListTileControlAffinity.leading,contentPadding:EdgeInsets.zero),_tech('Type V',s.typeV,s.freqV,s.limitV,busy,(v){s.typeV=v;},(v){s.freqV=v;},(v){s.limitV=v;}),_section('Protocols'),CheckboxListTile(value:s.disableIsoDep,onChanged:busy?null:(v){s.disableIsoDep=v??false;c.editPoll(s.copy());},title:const Text('Disable ISO-DEP'),contentPadding:EdgeInsets.zero),CheckboxListTile(value:s.disableNfcDep,onChanged:busy?null:(v){s.disableNfcDep=v??false;c.editPoll(s.copy());},title:const Text('Disable NFC-DEP (P2P)'),contentPadding:EdgeInsets.zero),CheckboxListTile(value:s.ddpc,onChanged:busy?null:(v){s.ddpc=v??false;c.editPoll(s.copy());},title:const Text('Enable DDPC (dynamic power control)'),contentPadding:EdgeInsets.zero),_section('Timing'),Row(children:[const Expanded(child:Text('Idle time between poll cycles')),SizedBox(width:90,child:TextFormField(initialValue:s.idleMs.toString(),enabled:!busy,keyboardType:TextInputType.number,onChanged:(v){s.idleMs=int.tryParse(v)??s.idleMs;c.editPoll(s.copy());},decoration:const InputDecoration(isDense:true,border:OutlineInputBorder()))),const Text(' ms')]),const SizedBox(height:12),if(changed&&!busy)const Text('Not applied yet: the reader still runs with the previous settings.',style:TextStyle(fontSize:12,color:fallColor)),const SizedBox(height:6),FilledButton(onPressed:changed&&!busy?c.applyPoll:null,child:Text(busy?'Restarting the reader…':'Apply and restart reader')),Row(children:[Expanded(child:OutlinedButton(onPressed:changed&&!busy?c.revertPoll:null,child:const Text('Revert edits'))),const SizedBox(width:8),Expanded(child:OutlinedButton(onPressed:!busy?c.restorePollDefaults:null,child:const Text('Firmware defaults')))]),if(c.pollMessage!=null)Text(c.pollMessage!,style:TextStyle(fontSize:11,color:c.pollMessage!.startsWith('Done')?riseColor:busy?const Color(0xFF65728A):fallColor)),if(c.pollStatus!=null&&c.pollStatus!.error!=0)Text('Last reported firmware error: ${formatPtxStatus(c.pollStatus!.error)}',style:const TextStyle(fontSize:11,color:fallColor)),const SizedBox(height:8),const Text('"Firmware defaults" (A, B, F 212 and V, every cycle, 5 devices, 100 ms) also restarts the reader. The settings are kept in RAM: after the board is reset it starts with the defaults again.',style:TextStyle(fontSize:10,color:Color(0xFF65728A)))]);}
   Widget _section(String s)=>Padding(padding:const EdgeInsets.only(top:18,bottom:8),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(s,style:const TextStyle(fontSize:16,fontWeight:FontWeight.bold)),const Divider()]));
   Widget _pick(String label,int value,Map<int,String> opts,bool en,ValueChanged<int> cb)=>Column(crossAxisAlignment:CrossAxisAlignment.start,children:[Text(label,style:const TextStyle(fontSize:10,color:Color(0xFF65728A))),DropdownButton<int>(value:opts.containsKey(value)?value:opts.keys.first,onChanged:en?(v){if(v!=null)cb(v);}:null,items:[for(final e in opts.entries)DropdownMenuItem(value:e.key,child:Text(e.value,style:const TextStyle(fontSize:13)))])]);
   Widget _tech(String name,bool enabled,int freq,int limit,bool busy,ValueChanged<bool> e,ValueChanged<int> f,ValueChanged<int> l)=>Row(children:[Checkbox(value:enabled,onChanged:busy?null:(v){e(v??false);widget.c.editPoll(widget.c.pollDraft!.copy());}),Expanded(child:Text(name,style:const TextStyle(fontSize:13))),_miniDrop('Poll frequency',freq,{for(var i=1;i<=10;i++)i:i==1?'every cycle':'every ${i}th'},!busy,(v){f(v);widget.c.editPoll(widget.c.pollDraft!.copy());}),const SizedBox(width:6),_miniDrop('Device limit',limit,{for(final i in [1,2,3,4,5,6,8,10,15,20,30,40,50])i:'$i'},!busy,(v){l(v);widget.c.editPoll(widget.c.pollDraft!.copy());})]);
@@ -2367,8 +2496,8 @@ class _PslScreenState extends State<PslScreen> {
 
     final p = c.qParams;
     final st = c.pslStatus;
-    final running = (st?.state ?? 0) != 0;
-    final measuring = st?.state == 1;
+    final running = c.qBusy || (st != null && st.state != 0);
+    final measuring = st?.state == 1 && !c.qStatusUncertain;
 
     return ListView(
       children: [
@@ -2378,26 +2507,31 @@ class _PslScreenState extends State<PslScreen> {
         ),
         const SizedBox(height: 8),
 
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             FilledButton(
-              onPressed: !running && p.valid ? c.startQ : null,
+              onPressed: c.qCanStart ? c.startQ : null,
               child: const Text('Start', style: TextStyle(fontSize: 13)),
             ),
-            const SizedBox(width: 8),
             OutlinedButton(
-              onPressed: running ? c.stopQ : null,
+              onPressed: c.qCanStop ? c.stopQ : null,
               child: const Text('Stop', style: TextStyle(fontSize: 13)),
             ),
-            const Spacer(),
-            Checkbox(
-              value: c.qKeep,
-              onChanged: (v) => c.setQKeep(v ?? false),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Checkbox(
+                  value: c.qKeep,
+                  onChanged: (v) => c.setQKeep(v ?? false),
+                ),
+                const Text('Keep trace', style: TextStyle(fontSize: 12)),
+              ],
             ),
-            const Text('Keep trace', style: TextStyle(fontSize: 12)),
-            const SizedBox(width: 8),
             OutlinedButton(
-              onPressed: c.clearQ,
+              onPressed: running ? null : c.clearQ,
               child: const Text('Clear', style: TextStyle(fontSize: 12)),
             ),
           ],
@@ -2480,10 +2614,12 @@ class _PslScreenState extends State<PslScreen> {
           ),
 
         Text(
-          switch (st?.state) {
+          c.qStatusUncertain ? 'Reader status unconfirmed' : switch (st?.state) {
+            0 => 'Reader running',
             1 => 'Measuring · sweep ${(st?.sweeps ?? 0) + 1}',
             2 => 'Restarting the reader…',
-            _ => 'Reader running',
+            null => 'Waiting for PSL status…',
+            _ => 'Unknown reader state (${st!.state})',
           },
           style: TextStyle(
             fontSize: 12,
@@ -2514,10 +2650,38 @@ class _PslScreenState extends State<PslScreen> {
 
         if (st != null && st.error != 0)
           Text(
-            'Last error 0x${st.error.toRadixString(16).padLeft(4, '0')} '
-            '(ADC clipping: lower the amplitude / check the antenna)',
+            'Last reported firmware error: ${formatPtxStatus(st.error)}',
             style: const TextStyle(fontSize: 11, color: fallColor),
           ),
+
+        Wrap(
+          spacing: 8,
+          children: [
+            TextButton(
+              onPressed: c.qBusy ? null : c.refreshQStatus,
+              child: const Text('Refresh status'),
+            ),
+            TextButton(
+              onPressed: c.qLastRx == null && c.qLastTx == null ? null : () async {
+                final diagnostics = 'PSL control TX: ${c.qLastTx ?? "-"}\n'
+                    'PSL status RX: ${c.qLastRx ?? "-"}\n'
+                    'RX time: ${c.qLastRxTime?.toIso8601String() ?? "-"}\n'
+                    'State: ${c.pslStatus?.state ?? "-"}\n'
+                    'Error: ${c.pslStatus == null ? "-" : formatPtxStatus(c.pslStatus!.error)}\n'
+                    'Message: ${c.qMessage ?? "-"}\n'
+                    'Recent PSL events:\n'
+                    '${c.events.where((e) => e.text.startsWith("PSL ")).toList().reversed.take(20).map((e) => "${e.time.toIso8601String()} ${e.text}").join("\n")}';
+                await Clipboard.setData(ClipboardData(text: diagnostics));
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('PSL diagnostics copied')));
+                }
+              },
+              child: const Text('Copy diagnostics'),
+            ),
+          ],
+        ),
+        if (c.qLastRx != null)
+          SelectableText('PSL status RX: ${c.qLastRx}', style: const TextStyle(fontSize: 10, fontFamily: 'monospace')),
 
         SizedBox(
           height: 260,
