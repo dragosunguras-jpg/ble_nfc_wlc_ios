@@ -468,7 +468,7 @@ private final class Board3DPlatformView: NSObject, FlutterPlatformView, UIGestur
     let hits = sceneView.hitTest(point, options: [
       .categoryBitMask: 1,
       .searchMode: SCNHitTestSearchMode.all.rawValue
-    ]).sorted { $0.distance < $1.distance }
+    ])
     // Preserve the original interactive component labels. The new antenna
     // labels and copper/board surfaces are picked with nearest-hit ordering.
     guard let hit = hits.first(where: { $0.node.name?.hasPrefix("label:") == true })
