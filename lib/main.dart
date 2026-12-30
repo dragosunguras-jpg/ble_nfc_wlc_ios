@@ -1703,12 +1703,15 @@ class _Board3DState extends State<Board3D> {
   }
 
   Widget _partButton(String label, BoardPart part, bool active) {
+    final isNfc = part == BoardPart.nfc;
+    final activeColor = isNfc ? const Color(0xFF1264AE) : const Color(0xFF17713B);
+    final activeBackground = isNfc ? const Color(0xFFE0EEFC) : const Color(0xFFE0F4E7);
     return OutlinedButton(
       onPressed: () => widget.onPart(part),
       style: OutlinedButton.styleFrom(
-        foregroundColor: active ? const Color(0xFF17713B) : renesasBlue,
-        backgroundColor: active ? const Color(0xFFE0F4E7) : null,
-        side: BorderSide(color: active ? riseColor : renesasBlue.withAlpha(100)),
+        foregroundColor: active ? activeColor : renesasBlue,
+        backgroundColor: active ? activeBackground : null,
+        side: BorderSide(color: active ? activeColor : renesasBlue.withAlpha(100)),
         visualDensity: VisualDensity.compact,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       ),
@@ -1777,7 +1780,7 @@ class _Board3DState extends State<Board3D> {
           runSpacing: 4,
           children: [
             _partButton('WLC', BoardPart.wlc, widget.wlcActive),
-            _partButton('PTX205R', BoardPart.nfc, widget.cardActive),
+            _partButton('NFC · PTX205R', BoardPart.nfc, widget.cardActive),
             _partButton('RA6B1', BoardPart.mcu, false),
           ],
         ),
