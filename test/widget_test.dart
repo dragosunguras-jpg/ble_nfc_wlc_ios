@@ -1,4 +1,4 @@
-import 'package:flutter_test/flutter_test.dart';
+﻿import 'package:flutter_test/flutter_test.dart';
 import 'package:ble_nfc_wlc_ios/main.dart';
 import 'package:ble_nfc_wlc_ios/ptx_status.dart';
 
@@ -6,9 +6,9 @@ void main() {
   test('Default PSL Start payload is unchanged', () {
     final p = QParams();
     expect(p.valid, isTrue);
-    expect(p.encodeStart(), [0x01, 0x40, 0x06, 0x05, 0x03, 0x01]);
+    expect(p.encodeStart(), [0x01, 0x40, 0x06, 0x05, 0x03, 0x01, 0x64]);
     expect(p.points, 320);
-    expect(QParams(continuous: false).encodeStart().last, 0);
+    expect(QParams(continuous: false).encodeStart()[5], 0);
     expect(QParams(avgIndex: 6).valid, isFalse);
   });
 
@@ -51,3 +51,4 @@ void main() {
     expect(qActionOutcome(QAction.stop, failed, null, false), contains('0x0100'));
   });
 }
+

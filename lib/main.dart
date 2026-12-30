@@ -533,12 +533,15 @@ class QParams {
   int stepKhz;
   int avgIndex;
   bool continuous;
-  QParams({this.spanKhz = 1600, this.stepKhz = 5, this.avgIndex = 3, this.continuous = true});
+  /// CW "Wave amplitude" of the RF field during the measurement, in percent (same slider as the RUL Config Tool).
+  int cwPercent;
+  QParams({this.spanKhz = 1600, this.stepKhz = 5, this.avgIndex = 3, this.continuous = true, this.cwPercent = 100});
   int get startHz => 13560000 - spanKhz * 1000 ~/ 2;
   int get stepHz => stepKhz * 1000;
   int get points => (spanKhz + stepKhz - 1) ~/ stepKhz;
-  bool get valid => spanKhz >= 1 && spanKhz <= 5000 && stepKhz >= 1 && stepKhz <= 255 && avgIndex >= 0 && avgIndex <= 5 && points >= 1 && points <= 1000;
-  List<int> encodeStart() => [1, spanKhz & 0xFF, (spanKhz >> 8) & 0xFF, stepKhz & 0xFF, avgIndex & 0xFF, continuous ? 1 : 0];
+  bool get valid => spanKhz >= 1 && spanKhz <= 5000 && stepKhz >= 1 && stepKhz <= 255 && avgIndex >= 0 && avgIndex <= 5 && points >= 1 && points <= 1000 && cwPercent >= 1 && cwPercent <= 100;
+  // The 7th byte (CW amplitude in percent) is understood by the firmware that supports it; older firmware rejects 7 bytes.
+  List<int> encodeStart() => [1, spanKhz & 0xFF, (spanKhz >> 8) & 0xFF, stepKhz & 0xFF, avgIndex & 0xFF, continuous ? 1 : 0, cwPercent & 0xFF];
 }
 
 class QResult {
@@ -1219,7 +1222,7 @@ class BleController extends ChangeNotifier {
   Future<void> startQ() async {
     if (!qCanStart) return;
     _qAmps.clear();
-    qRunParams = QParams(spanKhz: qParams.spanKhz, stepKhz: qParams.stepKhz, avgIndex: qParams.avgIndex, continuous: qParams.continuous);
+    qRunParams = QParams(spanKhz: qParams.spanKhz, stepKhz: qParams.stepKhz, avgIndex: qParams.avgIndex, continuous: qParams.continuous, cwPercent: qParams.cwPercent);
     if (qKeep && qTrace != null) { qKept.add(qTrace!); if (qKept.length > 6) qKept.removeAt(0); } else if (!qKeep) qKept.clear();
     qTrace = null;
     qResult = null;
@@ -2553,6 +2556,7 @@ class _PslScreenState extends State<PslScreen> {
                   stepKhz: p.stepKhz,
                   avgIndex: p.avgIndex,
                   continuous: p.continuous,
+                  cwPercent: p.cwPercent,
                 ),
               ),
             ),
@@ -2567,6 +2571,7 @@ class _PslScreenState extends State<PslScreen> {
                   stepKhz: v,
                   avgIndex: p.avgIndex,
                   continuous: p.continuous,
+                  cwPercent: p.cwPercent,
                 ),
               ),
             ),
@@ -2581,9 +2586,38 @@ class _PslScreenState extends State<PslScreen> {
                   stepKhz: p.stepKhz,
                   avgIndex: v,
                   continuous: p.continuous,
+                  cwPercent: p.cwPercent,
                 ),
               ),
               display: (v) => avgs[v],
+            ),
+          ],
+        ),
+
+        // CW "Wave amplitude" of the RF field during the measurement (like the RUL Config Tool). Lower it if the
+        // firmware reports ADC clipping, e.g. when the poller is taken out of the field.
+        Row(
+          children: [
+            Text('Wave amplitude (CW) ${p.cwPercent} %', style: const TextStyle(fontSize: 12)),
+            Expanded(
+              child: Slider(
+                value: p.cwPercent.toDouble().clamp(5, 100),
+                min: 5,
+                max: 100,
+                divisions: 19,
+                label: '${p.cwPercent} %',
+                onChanged: running
+                    ? null
+                    : (v) => c.setQParams(
+                          QParams(
+                            spanKhz: p.spanKhz,
+                            stepKhz: p.stepKhz,
+                            avgIndex: p.avgIndex,
+                            continuous: p.continuous,
+                            cwPercent: v.round(),
+                          ),
+                        ),
+              ),
             ),
           ],
         ),
@@ -2598,6 +2632,7 @@ class _PslScreenState extends State<PslScreen> {
                       stepKhz: p.stepKhz,
                       avgIndex: p.avgIndex,
                       continuous: v,
+                      cwPercent: p.cwPercent,
                     ),
                   ),
           title: const Text(
